@@ -1,16 +1,37 @@
 import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
 
-// GTAO's normal override otherwise turns even zero-opacity engine glows into
-// solid occluders. Their animated silhouettes cause dark flashes on the hull.
+const exclude = material => material.transparent || !material.depthWrite;
+
+// The normal override would turn engine glows into solid occluders. Only
+// remember objects we actually hide, leaving inactive subtrees untouched.
 export class StableGTAOPass extends GTAOPass {
+  hiddenObjects = [];
+
+  hideEffect = object => {
+    if (object.isPoints || object.isLine || (object.isMesh &&
+      (Array.isArray(object.material) ? object.material.every(exclude) : exclude(object.material)))) {
+      this.hiddenObjects.push(object);
+      object.visible = false;
+    }
+  };
+
   overrideVisibility() {
-    super.overrideVisibility();
-    this.scene.traverse((object) => {
-      if (!object.isMesh) return;
-      const materials = Array.isArray(object.material) ? object.material : [object.material];
-      if (materials.every((material) => material.transparent || !material.depthWrite)) {
-        object.visible = false;
-      }
-    });
+    this.scene.traverseVisible(this.hideEffect);
+  }
+
+  restoreVisibility() {
+    for (const object of this.hiddenObjects) object.visible = true;
+    this.hiddenObjects.length = 0;
+  }
+
+  // The main render has already updated the scene for this frame.
+  renderOverride(...args) {
+    const auto = this.scene.matrixWorldAutoUpdate;
+    this.scene.matrixWorldAutoUpdate = false;
+    try {
+      super.renderOverride(...args);
+    } finally {
+      this.scene.matrixWorldAutoUpdate = auto;
+    }
   }
 }

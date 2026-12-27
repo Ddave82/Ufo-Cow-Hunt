@@ -33,13 +33,20 @@ Vite and a custom Blender model library.
 Each mission has three timed waves: **10 animals in 1:35**, **15 in 1:55**, then
 **20 in 2:15**. Fly above a target and hold the tractor beam to collect it. Build
 combos, find the bonus character and touch floating energy cores to recharge.
-Cores are optional and do not require the beam.
+Cores are optional and do not require the beam. The beam panel highlights a
+target in range. Chain pickups of animals or bonus characters within seven
+seconds to increase the multiplier up to ×6. The bar below the score shows
+the time left to keep the chain. A yellow arrow on the radar points to the
+last animal when it is off the map.
 
 Drones slow the UFO and drain energy on contact. Choose Easy (no drones), Normal
 (three) or Hard (four). From wave two, boost can scare animals; in wave three,
 targets wander. Every wave receives fresh, separated spawn positions on clear ground;
 animals avoid water, buildings, trees, fences and each other while moving. Wave timeouts advance the mission; clear the last wave in time for
-the takeoff finish. The results screen breaks down animals, pickups and bonuses.
+the takeoff finish. The results screen breaks down animals, pickups, waves
+cleared and bonuses. Personal bests are saved in the current browser per
+mission and difficulty when storage is available. Switching difficulty
+during a run skips the personal best for that run.
 
 | Key | Action |
 | --- | --- |
@@ -51,8 +58,16 @@ the takeoff finish. The results screen breaks down animals, pickups and bonuses.
 | **Esc** | Settings / pause |
 | **M** | Mute |
 
-Contextual hints explain the controls. Settings include drone difficulty, music and
+Esc or leaving the game window pauses a flight, including the timer and patrols.
+Use Resume or Esc to continue. Contextual hints explain the controls.
+Settings include drone difficulty, music and
 effects volume. Music, ambience and beam/takeoff/countdown sounds are bundled locally.
+
+To profile first use of the tractor beam locally, open `/?beamTest=1` on
+the development server and click Start Game. After the intro, two beam
+activations report frame intervals in milliseconds and newly created GPU
+programs. Expect zero new programs on both activations. Append
+`&forceItchCompat=1` to check the embedded graphics profile.
 
 ## The October visual update
 

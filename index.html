@@ -14,6 +14,7 @@
         <span>Score</span>
         <strong id="score">0</strong>
         <small id="combo">Combo x1</small>
+        <div class="combo-track" aria-hidden="true"><i id="combo-fill"></i></div>
       </div>
       <div class="status panel">
         <span id="target-count">0 cows left</span>
@@ -27,7 +28,7 @@
       <div class="radar-label"><i></i> Live radar <span>SCAN / 360°</span></div>
     </div>
     <div id="energy" class="panel">
-      <span>Tractor beam <b class="energy-shortcut">SPACE</b></span>
+      <span><b class="energy-shortcut">SPACE</b><b id="beam-status">Tractor beam</b></span>
       <div class="meter"><i id="energy-fill"></i></div>
       <small id="energy-label">100%</small>
     </div>
@@ -154,6 +155,7 @@
       <span id="final-level">Farm Night</span>
       <span id="final-time">Time: 00:00</span>
       <span id="final-score">Score: 0</span>
+      <small id="personal-best"></small>
       <div class="score-breakdown">
         <div><span>Animals collected</span><b id="breakdown-animals">0 pts</b></div>
         <div><span>Diamonds collected</span><b id="breakdown-boosters">0 pts</b></div>

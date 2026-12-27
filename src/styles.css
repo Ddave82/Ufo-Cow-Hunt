@@ -419,7 +419,7 @@ body[data-preview-level="ice"] .menu-panel {
   text-transform: uppercase;
 }
 
-#end-screen span {
+#end-screen > span {
   color: #fff2a5;
   font-size: 1rem;
   font-weight: 800;
@@ -471,6 +471,36 @@ body[data-preview-level="ice"] .menu-panel {
   background: rgba(255, 255, 255, 0.045);
   text-align: left;
 }
+
+#personal-best {
+  margin-top: -6px;
+  letter-spacing: 0.1em;
+  font-weight: 750;
+  text-transform: uppercase;
+}
+
+#end-screen .new-best { color: var(--mint); }
+
+.combo-track {
+  height: 3px;
+  margin-top: 6px;
+  background: #b4f5d423;
+  border-radius: 2px;
+}
+
+#combo-fill {
+  display: block;
+  height: 100%;
+  background: var(--mint);
+  transform-origin: left;
+  transform: scaleX(0);
+}
+
+#energy.in-range:not(.draining) {
+  border-color: #ffe86b;
+}
+
+#energy.in-range #beam-status { color: #ffe86b; }
 
 .score-breakdown div {
   display: grid;
@@ -1171,6 +1201,33 @@ body[data-ui-state="MAIN_MENU"]::before {
   #main-menu #play-button { grid-column: 1 / -1; min-height: 48px; }
   #main-menu .primary-button { padding: 0 10px; font-size: 0.7rem; }
   #main-menu .secondary span + span { display: none; }
+}
+/* Keep notifications between the battery and the radar. */
+@media (min-width: 760px) and (max-width: 1080px) {
+  body[data-ui-state="PLAYING"] #message {
+    left: calc(50% + 40px);
+    width: calc(100vw - 504px);
+    padding: 10px;
+  }
+  #tutorial-hint { width: min(430px, calc(100vw - 420px)); }
+}
+@media (max-width: 759px) {
+  body[data-ui-state="PLAYING"] #message,
+  #tutorial-hint {
+    left: 16px;
+    transform: none;
+    width: calc(100vw - 228px);
+    padding: 10px;
+  }
+  body[data-ui-state="PLAYING"] #message { bottom: 112px; }
+  #tutorial-hint { bottom: 202px; }
+  #message strong, #tutorial-hint strong { font-size: 0.78rem; }
+}
+@media (max-width: 520px) {
+  .status { min-width: 0; }
+  .status span { font-size: 10px; }
+  #settings-toggle { bottom: 174px; }
+  body[data-ui-state="PLAYING"] #message, #tutorial-hint { width: calc(100vw - 176px); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }

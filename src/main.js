@@ -10,6 +10,7 @@ import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import "./styles.css";
 import { createTerrainMaterial, createGroundDetails } from "./landscape/surface.js";
 import { createNaturalBoundary, createAtmosphere, createMeadowFlowers } from "./landscape/atmosphere.js";
+import { createHerd } from "./models/herd.js";
 import { createUfo } from "./models/ufo.js";
 import { loadModelLibrary, createModel, modelForMesh, modelForInstances, modelInstances, retainModelResources, modelLibraryStats } from "./models/library.js";
 
@@ -42,6 +43,10 @@ const minimapCanvas = document.querySelector("#minimap");
 const minimap = minimapCanvas.getContext("2d");
 const scoreNode = document.querySelector("#score");
 const comboNode = document.querySelector("#combo");
+const comboFill = document.querySelector("#combo-fill");
+const beamStatus = document.querySelector("#beam-status");
+const comboWindow = 7;
+const scoreFormat = new Intl.NumberFormat("en-US");
 const targetCountNode = document.querySelector("#target-count");
 const waveTimerNode = document.querySelector("#wave-timer");
 const bonusStatusNode = document.querySelector("#bonus-status");
@@ -109,6 +114,12 @@ const minimapUpdateInterval = ITCH_COMPAT_MODE ? 1 / 20 : 1 / 30;
 const initialRenderSize = getRenderDisplaySize();
 
 const scene = new THREE.Scene();
+// The scene itself never moves. Static cells keep their existing world matrices.
+scene.matrixAutoUpdate = false;
+let herd;
+scene.onBeforeRender = () => {
+  if (!scene.overrideMaterial) herd?.sync(collectibles, camera);
+};
 scene.background = new THREE.Color(0x030713);
 scene.fog = new THREE.FogExp2(0x061226, 0.012);
 
@@ -320,6 +331,7 @@ const keys = new Set();
 const collectibles = [];
 const powerups = [];
 const hazards = [];
+const patrolMarkers = [];
 const windmillRotors = [];
 let ambientLandscape = null;
 const reducedLandscapeMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -555,13 +567,16 @@ let beamEnergy = 100;
 let alertLevel = 0;
 let gameWon = false;
 let gameStarted = false;
+let missionPaused = false;
+let resumeCountdown = false;
 let currentWaveIndex = 0;
 let waveCowGoal = waveConfigs[0].cowGoal;
 let waveCowsCollected = 0;
 let waveStartedAt = 0;
 let waveTimeRemaining = waveConfigs[0].timeLimit;
 let countdownPlayedForWave = -1;
-let totalCowsCollected = 0;
+let wavesCleared = 0;
+let mixedDifficulty = false;
 let selectedLevelId = readStoredMission();
 let activeLevelId = selectedLevelId;
 let uiState = UI_STATES.MAIN_MENU;
@@ -621,6 +636,7 @@ scene.add(ufo.group);
 
 const beam = createBeam();
 ufo.group.add(beam);
+let beamWarmupPending = true;
 
 const cowHint = createCowHint();
 scene.add(cowHint);
@@ -643,6 +659,16 @@ if (PERF_DEBUG) {
 }
 
 window.addEventListener("resize", scheduleResize);
+window.addEventListener("blur", pauseOnFocusLoss);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) pauseOnFocusLoss();
+});
+
+function pauseOnFocusLoss() {
+  keys.clear();
+  beamLatchUntil = 0;
+  if (uiState === UI_STATES.PLAYING && gameStarted && !gameWon) openSettings();
+}
 window.addEventListener("pointerdown", initAudio, { once: true });
 window.addEventListener("keydown", onKeyDown);
 window.addEventListener("keyup", (event) => {
@@ -691,6 +717,9 @@ initAudio();
 
 function onKeyDown(event) {
   const key = normalizeKey(event);
+  // Preserve native keyboard controls in the menus, including sliders.
+  if (uiState !== UI_STATES.PLAYING && event.target instanceof Element &&
+      event.target.matches("input, button") && key !== "Escape" && key !== "KeyM") return;
   if (
     [
       "ArrowUp",
@@ -713,7 +742,7 @@ function onKeyDown(event) {
   if (key === "KeyM" && !event.repeat) {
     soundMuted = !soundMuted;
     updateMasterVolume();
-    flashMessage(soundMuted ? "Sound muted" : "Sound on");
+    if (uiState === UI_STATES.PLAYING) flashMessage(soundMuted ? "Sound muted" : "Sound on");
   }
 
   if (key === "Escape" && !event.repeat) {
@@ -733,6 +762,7 @@ function onKeyDown(event) {
     return;
   }
 
+  if (event.repeat) return;
   initAudio();
   keys.add(key);
 
@@ -742,17 +772,39 @@ function onKeyDown(event) {
 }
 
 function openSettings() {
+  if (uiState === UI_STATES.PLAYING) {
+    missionPaused = true;
+    clock.stop();
+    resumeCountdown = Boolean(countdownAudio && !countdownAudio.paused);
+    countdownAudio?.pause();
+    stopBeamSound();
+    updateAudio();
+    boostActive = false;
+  }
   previousUiState = uiState === UI_STATES.SETTINGS ? previousUiState : uiState;
   updateSettingsActions();
   setUiState(UI_STATES.SETTINGS);
 }
 
 function closeSettings() {
+  resumeMissionClock();
   setUiState(previousUiState || UI_STATES.MAIN_MENU);
+  if (resumeCountdown && !soundMuted) countdownAudio.play().catch(() => {});
+  resumeCountdown = false;
+}
+
+function resumeMissionClock() {
+  if (!missionPaused) return;
+  const elapsed = clock.elapsedTime;
+  clock.start();
+  clock.elapsedTime = elapsed;
+  missionPaused = false;
 }
 
 function updateSettingsActions() {
   const showMainMenuAction = previousUiState === UI_STATES.PLAYING;
+  settingsPanelNode.querySelector("strong").textContent = showMainMenuAction ? "Paused" : "Settings";
+  settingsCloseNode.textContent = showMainMenuAction ? "Resume" : "Back";
   mainMenuButtonNode.classList.toggle("hidden", !showMainMenuAction);
   mainMenuButtonNode.parentElement.classList.toggle("single-action", !showMainMenuAction);
 }
@@ -769,7 +821,7 @@ function startGame() {
 function startMission(levelId = selectedLevelId) {
   if (!levelConfigs[levelId]) levelId = "farm";
   saveSelectedMission(levelId);
-  applyLevel(levelId);
+  if (activeLevelId !== levelId) applyLevel(levelId);
   resetRunState();
   gameStarted = true;
   firstMove = true;
@@ -785,7 +837,6 @@ function returnToMainMenu() {
   tutorialManager.cancel();
   messageNode.classList.add("hidden");
   setUiState(UI_STATES.MAIN_MENU);
-  updateHud(true, clock.elapsedTime);
   clock.getDelta();
 }
 
@@ -794,7 +845,7 @@ function selectLevel(levelId) {
   selectedLevelId = levelId;
   saveSelectedMission(levelId);
   updateMissionCards();
-  applyLevel(levelId);
+  if (activeLevelId !== levelId) applyLevel(levelId);
 }
 
 function updateMissionCards() {
@@ -842,7 +893,16 @@ function setUiState(nextState) {
   settingsPanelNode.classList.toggle("hidden", nextState !== UI_STATES.SETTINGS);
   endScreenNode.classList.toggle("hidden", nextState !== UI_STATES.MISSION_COMPLETE);
   startScreenNode.classList.add("hidden");
+  for (const panel of [mainMenuNode, levelScreenNode, settingsPanelNode, startScreenNode, endScreenNode]) {
+    panel.inert = panel.classList.contains("hidden");
+  }
+  settingsToggleNode.inert = nextState !== UI_STATES.PLAYING;
+  if (nextState !== UI_STATES.PLAYING) document.body.classList.remove("drone-alert");
 
+  if (nextState === UI_STATES.PLAYING && document.hidden && gameStarted) {
+    openSettings();
+    return;
+  }
   if (nextState !== UI_STATES.PLAYING) {
     keys.clear();
     beamLatchUntil = 0;
@@ -886,6 +946,8 @@ function showMissionIntro(waveIndex, { firstMission = false } = {}) {
 }
 
 function resetRunState() {
+  resumeMissionClock();
+  resumeCountdown = false;
   clearWaveTransitionTimers();
   if (tutorialManager) tutorialManager.cancel();
   gameWon = false;
@@ -900,6 +962,12 @@ function resetRunState() {
   lastCollectTime = -Infinity;
   beamEnergy = 100;
   alertLevel = 0;
+  droneDrainUntil = -Infinity;
+  droneDrainStrength = 0;
+  // Start each patrol on the side of its orbit furthest from launch.
+  hazards.forEach(({ userData }) => {
+    userData.angle = Math.atan2(userData.center.z - 18, userData.center.x);
+  });
   missionStartTime = 0;
   missionEndTime = 0;
   takeoffUntil = 0;
@@ -908,7 +976,8 @@ function resetRunState() {
   waveStartedAt = 0;
   waveTimeRemaining = waveConfigs[0].timeLimit;
   countdownPlayedForWave = -1;
-  totalCowsCollected = 0;
+  wavesCleared = 0;
+  mixedDifficulty = false;
   waveTransitionActive = false;
   keys.clear();
   stopBeamSound();
@@ -925,9 +994,12 @@ function resetRunState() {
   ufo.trail.material.opacity = 0.2;
   ufo.engineGlow.intensity = 5.2;
   ufo.boostGlow.material.opacity = 0;
+  ufo.boostGlow.visible = false;
   beam.visible = false;
 
+  previousCowSpots = [];
   prepareWave(0);
+  updateHud(true);
 }
 
 function applyLevel(levelId) {
@@ -974,10 +1046,12 @@ function applyVisualPreset(levelId) {
 }
 
 function rebuildLevel() {
+  beamWarmupPending = true;
   clearLevelObjects();
   collectibles.length = 0;
   powerups.length = 0;
   hazards.length = 0;
+  patrolMarkers.length = 0;
   windmillRotors.length = 0;
   waterSurfaces.length = 0;
   waterRipples.length = 0;
@@ -991,8 +1065,8 @@ function rebuildLevel() {
   addLevelObject(ambientLandscape);
   indexSpawnObstacles();
   freezeStaticLevelObjects();
-  spawnCollectibles();
   spawnPowerups();
+  spawnCollectibles();
   spawnHazards();
   renderer.shadowMap.needsUpdate = true;
 }
@@ -1204,6 +1278,11 @@ function geometryAttributeSignature(geometry) {
 
 function freezeObjectTransforms(root, movingTransforms = null) {
   root.traverse((object) => {
+    // Flat transparent decals have no overlapping back faces to sort.
+    if (object.material?.transparent && object.material.side === THREE.DoubleSide &&
+        (object.geometry?.type === "RingGeometry" || object.geometry?.type === "CircleGeometry")) {
+      object.material.forceSinglePass = true;
+    }
     object.updateMatrix();
     if (!movingTransforms?.has(object)) object.matrixAutoUpdate = false;
   });
@@ -1271,11 +1350,18 @@ function setMusicVolume(value) {
 }
 
 function readStoredDifficulty() {
+  try {
+    const saved = localStorage.getItem("ufoCowHuntDifficulty");
+    if (Object.hasOwn(difficultyConfigs, saved)) return saved;
+  } catch {
+    // Embedded games may have storage disabled.
+  }
   return "normal";
 }
 
 function setDifficulty(value, { persist = true, rebuild = true } = {}) {
-  difficulty = difficultyConfigs[value] ? value : "normal";
+  const previous = difficulty;
+  difficulty = Object.hasOwn(difficultyConfigs, value) ? value : "normal";
   difficultyButtonNodes.forEach((button) => {
     const selected = button.dataset.difficulty === difficulty;
     button.classList.toggle("selected", selected);
@@ -1290,18 +1376,25 @@ function setDifficulty(value, { persist = true, rebuild = true } = {}) {
     }
   }
 
-  if (rebuild) {
+  if (rebuild && previous !== difficulty) {
+    if (gameStarted && !gameWon) mixedDifficulty = true;
     rebuildHazards();
     updateHud(true, clock.elapsedTime);
   }
 }
 
 function rebuildHazards() {
-  hazards.forEach((hazard) => {
-    scene.remove(hazard);
-    const objectIndex = levelObjects.indexOf(hazard);
-    if (objectIndex >= 0) levelObjects.splice(objectIndex, 1);
-  });
+  beamWarmupPending = true;
+  const retained = createResourceCollection();
+  retainModelResources(retained);
+  const released = createResourceCollection();
+  for (const object of [...hazards, ...patrolMarkers]) {
+    object.removeFromParent();
+    const index = levelObjects.indexOf(object);
+    if (index >= 0) levelObjects.splice(index, 1);
+    releaseObjectResources(object, retained, released);
+  }
+  patrolMarkers.length = 0;
   hazards.length = 0;
   alertLevel = 0;
   droneDrainUntil = -Infinity;
@@ -2166,12 +2259,6 @@ function addIceOutpost() {
   light.position.set(0, 1.55, 3.0);
   group.add(light);
   addLevelObject(group);
-}
-
-function createPolarBear(index) {
-  const group = createModel("polar_bear");
-  group.scale.setScalar(1.18);
-  return group;
 }
 
 function addIcebergs() {
@@ -3206,6 +3293,7 @@ function createBeam() {
     opacity: 0.3,
     depthWrite: false,
     side: THREE.DoubleSide,
+    forceSinglePass: true,
     blending: THREE.AdditiveBlending
   });
   const coreMaterial = new THREE.MeshBasicMaterial({
@@ -3214,6 +3302,7 @@ function createBeam() {
     opacity: 0.24,
     depthWrite: false,
     side: THREE.DoubleSide,
+    forceSinglePass: true,
     blending: THREE.AdditiveBlending
   });
   const groundGlowMaterial = new THREE.MeshBasicMaterial({
@@ -3257,6 +3346,40 @@ function updateBeamPalette(preset) {
   beam.userData.light.color.setHex(preset.beamColor);
 }
 
+// The spotlight changes the shader variant of every lit mesh. Draw once into
+// the composer's linear target before play so the GPU also uploads beam buffers.
+// The next RenderPass clears this offscreen image before it can reach the screen.
+function warmBeam() {
+  const target = renderer.getRenderTarget();
+  const visible = beam.visible;
+  const buffer = composer.readBuffer;
+  const scissor = buffer.scissor.clone();
+  const scissorTest = buffer.scissorTest;
+  try {
+    beam.visible = true;
+    buffer.scissor.set(0, 0, 1, 1);
+    buffer.scissorTest = true;
+    renderer.setRenderTarget(buffer);
+    // Include materials outside the initial camera view (e.g. distant animals).
+    renderer.compile(scene, camera);
+    renderer.render(scene, camera);
+    // Three also keys the AO normals shader by light count. Use the same
+    // material and visibility rules as the live pass, without running post FX.
+    gtaoPass.overrideVisibility();
+    try {
+      gtaoPass.renderOverride(renderer, gtaoPass.normalMaterial, buffer, 0x777777, 1);
+    } finally {
+      gtaoPass.restoreVisibility();
+    }
+    beamWarmupPending = false;
+  } finally {
+    beam.visible = visible;
+    buffer.scissor.copy(scissor);
+    buffer.scissorTest = scissorTest;
+    renderer.setRenderTarget(target);
+  }
+}
+
 function createCowHint() {
   const group = new THREE.Group();
   group.visible = false;
@@ -3293,40 +3416,22 @@ function createCowHint() {
 }
 
 function spawnCollectibles() {
-  const cowSpots = generateCowSpawnSpots(maxWaveCows);
-
-  cowSpots.forEach(({ x, z }, index) => {
-    const animal = createAnimal(index);
-    addCollectible(animal, "animal", x, z, 100);
-  });
-
+  const [asset, scale] = activeLevelId === "desert" ? ["camel", 1.12]
+    : activeLevelId === "ice" ? ["polar_bear", 1.18] : ["cow", 1.2];
+  herd = createHerd(asset, maxWaveCows);
+  addLevelObject(herd.group);
+  for (let i = 0; i < maxWaveCows; i++) {
+    const animal = new THREE.Object3D();
+    animal.scale.setScalar(scale);
+    animal.userData = { type: "animal", points: 100 };
+    collectibles.push(animal);
+  }
   const human = createHumanForLevel();
-  const bonusSpot = findRandomSpawnSpot({
-    zones: bonusSpawnZones,
-    used: cowSpots,
-    minDistance: 16
-  });
-  addCollectible(human, "bonus", bonusSpot.x, bonusSpot.z, 750);
+  human.userData.type = "bonus";
+  human.userData.points = 750;
+  collectibles.push(human);
+  addLevelObject(human);
   prepareWave(0);
-}
-
-function addCollectible(group, type, x, z, points) {
-  positionCollectible(group, type, x, z);
-  group.userData = {
-    type,
-    points,
-    collected: false,
-    active: true,
-    wobble: Math.random() * Math.PI * 2,
-    baseY: group.position.y,
-    moveTarget: null,
-    moveSpeed: 0,
-    moveUntil: 0,
-    scareCooldownUntil: 0,
-    wanderPauseUntil: 0
-  };
-  collectibles.push(group);
-  addLevelObject(group);
 }
 
 function prepareWave(waveIndex) {
@@ -3444,28 +3549,6 @@ function collectibleBaseHeight(type, x, z) {
   return terrainHeight(x, z);
 }
 
-function createAnimal(index) {
-  const animal = activeLevelId === "desert"
-    ? createCamel(index)
-    : activeLevelId === "ice"
-      ? createPolarBear(index)
-      : createCow(index);
-  batchOpaqueMeshes(animal);
-  return animal;
-}
-
-function createCow(index) {
-  const group = createModel("cow");
-  group.scale.setScalar(1.2);
-  return group;
-}
-
-function createCamel(index) {
-  const group = createModel("camel");
-  group.scale.setScalar(1.12);
-  return group;
-}
-
 function createHumanForLevel() {
   const human = activeLevelId === "desert"
     ? createDesertHuman()
@@ -3495,15 +3578,11 @@ function createIceHuman() {
 }
 
 function spawnPowerups() {
-  getActiveLevel().powerupSpots.forEach(([x, z], index) => {
-    const safeSpot = findDrySpot(x, z, index + 120);
+  for (let i = 0; i < activeEnergyCoresPerWave; i++) {
     const powerup = createEnergyCore();
-    powerup.position.set(safeSpot.x, terrainHeight(safeSpot.x, safeSpot.z) + energyCoreHoverHeight, safeSpot.z);
-    powerup.userData = { collected: true, baseY: powerup.position.y };
-    powerup.visible = false;
     powerups.push(powerup);
     addLevelObject(powerup);
-  });
+  }
 }
 
 function resetWavePowerups() {
@@ -3701,6 +3780,7 @@ function addPatrolZoneMarker(centerX, centerZ, radius, index) {
   marker.name = `patrol-center-marker-${index}`;
   marker.renderOrder = 2;
   freezeObjectTransforms(marker);
+  patrolMarkers.push(marker);
   addLevelObject(marker);
 }
 
@@ -3730,6 +3810,7 @@ function createPatrolDrone(index) {
 }
 
 function tick() {
+  if (missionPaused) return;
   const rawDelta = clock.getDelta();
   const delta = Math.min(rawDelta, 0.05);
   const gameplayDelta = Math.min(rawDelta, ITCH_COMPAT_MODE ? 0.085 : 0.05);
@@ -3762,9 +3843,9 @@ function tick() {
   updateLandscape(elapsed);
   updateCamera(delta);
   updateAudio();
-  updateHud(false, elapsed);
+  if (uiState === UI_STATES.PLAYING) updateHud(false, elapsed);
   updatePerfDebug(rawDelta, elapsed);
-  if (elapsed - lastMinimapDraw >= minimapUpdateInterval) {
+  if (uiState === UI_STATES.PLAYING && elapsed - lastMinimapDraw >= minimapUpdateInterval) {
     lastMinimapDraw = elapsed;
     drawMinimap(elapsed);
   }
@@ -3772,6 +3853,7 @@ function tick() {
   updateShadowMap();
   renderer.info.reset();
   composer.render();
+  if (beamWarmupPending && !missionPaused) warmBeam();
 }
 
 function updateShadowMap() {
@@ -3856,6 +3938,7 @@ function updateUfo(delta, elapsed) {
     boosting ? 0.18 + Math.sin(elapsed * 16) * 0.035 : 0,
     glowEase
   );
+  ufo.boostGlow.visible = ufo.boostGlow.material.opacity > 0.0001;
   ufo.boostGlow.scale.set(
     1.55 + (boosting ? Math.sin(elapsed * 12) * 0.03 : 0),
     0.18,
@@ -3911,6 +3994,17 @@ function updateTakeoff(delta, elapsed) {
   ufo.engineGlow.intensity = 14 + progress * 10;
 }
 
+const beamOrigin = new THREE.Vector3();
+let beamYaw = 0;
+
+function releaseBeamTarget() {
+  if (!abductingTarget) return;
+  // A cancelled pull must not drop an animal into water or inside a building.
+  abductingTarget.position.copy(beamOrigin);
+  abductingTarget.rotation.set(0, beamYaw, 0);
+  abductingTarget = null;
+}
+
 function updateBeam(delta, elapsed) {
   const wantsBeam = keys.has("Space") || performance.now() < beamLatchUntil;
   const hasBeamPower = beamEnergy > 2.5;
@@ -3922,7 +4016,7 @@ function updateBeam(delta, elapsed) {
   }
 
   if (!beamActive) {
-    abductingTarget = null;
+    releaseBeamTarget();
     if (wantsBeam && !hasBeamPower) {
       showNoPowerFeedback(elapsed);
     }
@@ -3945,8 +4039,12 @@ function updateBeam(delta, elapsed) {
       ? abductingTarget
       : findBeamTarget();
 
-  abductingTarget = target;
   if (!target) return;
+  if (!abductingTarget) {
+    beamOrigin.copy(target.position);
+    beamYaw = target.rotation.y;
+    abductingTarget = target;
+  }
 
   const targetPos = target.position;
   const ufoPos = ufo.group.position;
@@ -3987,7 +4085,7 @@ function findBeamTarget() {
 function collectTarget(target) {
   if (gameWon) return;
   const now = clock.elapsedTime;
-  combo = now - lastCollectTime < 7 ? Math.min(combo + 1, 6) : 1;
+  combo = now - lastCollectTime < comboWindow ? Math.min(combo + 1, 6) : 1;
   lastCollectTime = now;
 
   target.userData.collected = true;
@@ -4015,7 +4113,6 @@ function collectTarget(target) {
   );
   if (target.userData.type === "animal") {
     waveCowsCollected += 1;
-    totalCowsCollected += 1;
     if (waveCowsCollected >= waveCowGoal) completeWave(now);
   }
   tutorialManager.event("targetAbducted");
@@ -4124,8 +4221,9 @@ function isCollectibleMoveSafe(item, x, z) {
   if (!isSpawnSafe(x, z)) return false;
   for (const other of collectibles) {
     if (other === item || other.userData.collected || other.userData.active === false) continue;
-    const dx = other.position.x - x;
-    const dz = other.position.z - z;
+    const ground = other === abductingTarget ? beamOrigin : other.position;
+    const dx = ground.x - x;
+    const dz = ground.z - z;
     if (dx * dx + dz * dz < 5.5 * 5.5) return false;
   }
   return true;
@@ -4304,7 +4402,7 @@ function updateAudio() {
   if (!audio) return;
   const now = audio.ctx.currentTime;
   const speed = ufoState.velocity.length();
-  const engineActive = gameStarted && !gameWon;
+  const engineActive = gameStarted && !gameWon && !missionPaused;
   const takeoffActive = gameWon && clock.elapsedTime < takeoffUntil;
   const engineLevel = engineActive ? 0.007 + speed * 0.0058 : takeoffActive ? 0.085 : 0;
   const subLevel = engineActive ? 0.0024 + speed * 0.00245 : takeoffActive ? 0.035 : 0;
@@ -4312,34 +4410,45 @@ function updateAudio() {
   audio.engineSubOsc.frequency.setTargetAtTime(24 + speed * 1.45, now, 0.12);
   audio.engineGain.gain.setTargetAtTime(engineLevel, now, 0.12);
   audio.engineSubGain.gain.setTargetAtTime(subLevel, now, 0.14);
-  updateBeamSound(beamActive);
+  updateBeamSound(beamActive && !missionPaused);
+}
+
+function setLabel(node, value) {
+  if (node.textContent !== value) node.textContent = value;
 }
 
 function updateHud(force = false, elapsed = clock.elapsedTime) {
   if (!force && elapsed - lastHudUpdate < 0.12) return;
   lastHudUpdate = elapsed;
 
-  scoreNode.textContent = score.toLocaleString("en-US");
-  comboNode.textContent = `Combo x${combo}`;
+  const remaining = Math.max(0, comboWindow - (elapsed - lastCollectTime));
+  if (!remaining) combo = 1;
+  setLabel(scoreNode, scoreFormat.format(score));
+  setLabel(comboNode, `Combo x${combo}`);
+  comboFill.style.transform = `scaleX(${remaining / comboWindow})`;
 
-  targetCountNode.textContent = `Wave ${currentWaveIndex + 1} / ${waveConfigs.length}`;
+  setLabel(targetCountNode, `Wave ${currentWaveIndex + 1} / ${waveConfigs.length}`);
   const level = getActiveLevel();
-  bonusStatusNode.textContent = `${capitalize(level.animalPlural)}: ${waveCowsCollected} / ${waveCowGoal}`;
-  waveTimerNode.textContent = `Time ${formatTime(waveTimeRemaining)}`;
+  setLabel(bonusStatusNode, `${capitalize(level.animalPlural)}: ${waveCowsCollected} / ${waveCowGoal}`);
+  setLabel(waveTimerNode, `Time ${formatTime(Math.ceil(waveTimeRemaining))}`);
   waveTimerNode.classList.toggle("timer-warning", gameStarted && !gameWon && !waveTransitionActive && waveTimeRemaining <= 10);
 
-  if (elapsed < droneDrainUntil) dangerStatusNode.textContent = "Energy draining!";
-  else if (alertLevel > 70) dangerStatusNode.textContent = level.alarmText;
-  else if (alertLevel > 32) dangerStatusNode.textContent = "Patrol nearby";
-  else if (gameStarted && uiState === UI_STATES.PLAYING && elapsed - missionStartTime < 8) dangerStatusNode.textContent = "Mission active";
-  else dangerStatusNode.textContent = bonusCollected ? "Bonus found" : level.calmText;
+  const status = elapsed < droneDrainUntil ? "Energy draining!"
+    : alertLevel > 70 ? level.alarmText
+    : alertLevel > 32 ? "Patrol nearby"
+    : gameStarted && uiState === UI_STATES.PLAYING && elapsed - missionStartTime < 8 ? "Mission active"
+    : bonusCollected ? "Bonus found" : level.calmText;
+  setLabel(dangerStatusNode, status);
+  const ready = !beamActive && beamEnergy > 2.5 && uiState === UI_STATES.PLAYING && findBeamTarget();
+  setLabel(beamStatus, abductingTarget ? "Beaming up" : ready ? "Target in range" : "Tractor beam");
+  energyNode.classList.toggle("in-range", Boolean(ready || abductingTarget));
 
   const energyPercent = Math.round(beamEnergy);
   const draining = elapsed < droneDrainUntil || droneDrainStrength > 0.08;
   energyNode.classList.toggle("draining", draining);
-  document.body.classList.toggle("drone-alert", draining);
+  document.body.classList.toggle("drone-alert", draining && uiState === UI_STATES.PLAYING);
   energyFillNode.style.transform = `scaleX(${beamEnergy / 100})`;
-  energyLabelNode.textContent = draining ? `${energyPercent}% - DRAINING` : `${energyPercent}%`;
+  setLabel(energyLabelNode, draining ? `${energyPercent}% - DRAINING` : `${energyPercent}%`);
   energyNode.style.setProperty("--drone-drain-strength", draining ? droneDrainStrength.toFixed(2) : "0");
   document.body.style.setProperty("--drone-drain-strength", draining ? droneDrainStrength.toFixed(2) : "0");
 }
@@ -4347,6 +4456,7 @@ function updateHud(force = false, elapsed = clock.elapsedTime) {
 function completeWave(elapsed) {
   if (waveTransitionActive || gameWon) return;
   const completedWave = getCurrentWaveConfig();
+  wavesCleared++;
   stopCountdownSound();
   score += completedWave.bonus;
   scoreBreakdown.waveBonusScore += completedWave.bonus;
@@ -4397,6 +4507,7 @@ function timeoutWave(elapsed) {
   const timedOutWave = getCurrentWaveConfig();
   stopCountdownSound();
   waveTimeRemaining = 0;
+  releaseBeamTarget();
   waveTransitionActive = true;
   setUiState(UI_STATES.MISSION_INTRO);
   beamActive = false;
@@ -4472,13 +4583,37 @@ function finishMission(elapsed, { completed = true } = {}) {
   finalTimeNode.textContent = `Time: ${formatTime(missionEndTime - missionStartTime)}`;
   finalScoreNode.textContent = `Score: ${score.toLocaleString("en-US")}`;
   updateFinalBreakdown();
+  updateBestScore();
   setUiState(UI_STATES.MISSION_COMPLETE);
-  flashMessage(completed ? "Mission complete. All targets collected." : "Time up. Score locked.");
+  window.clearTimeout(flashMessage.timeout);
+  messageNode.classList.add("hidden");
+  messageNode.classList.remove("wave-message", "mission-intro");
   if (completed) {
     playTakeoffSound();
     playBonusJingle();
   } else {
     playNoPowerSound();
+  }
+}
+
+function updateBestScore() {
+  const node = document.querySelector("#personal-best");
+  const label = difficultyConfigs[difficulty].label;
+  node.classList.remove("new-best");
+  if (mixedDifficulty) {
+    node.textContent = "Mixed difficulty · Unranked";
+    return;
+  }
+  node.textContent = label;
+  if (import.meta.env.DEV && hasRuntimeFlag("modelTest")) return;
+  try {
+    const key = `ufoCowHunt.best.${activeLevelId}.${difficulty}`;
+    const best = Number(localStorage.getItem(key)) || 0;
+    if (score > best) localStorage.setItem(key, String(score));
+    node.classList.toggle("new-best", score > best);
+    node.textContent = `${label} · ${score > best ? "New best" : "Best"} ${scoreFormat.format(Math.max(best, score))}`;
+  } catch {
+    // Scores remain playable without storage in embedded browsers.
   }
 }
 
@@ -4507,8 +4642,17 @@ function updateFinalBreakdown() {
   breakdownStatsNode.textContent =
     `${scoreBreakdown.animalsCollectedTotal} ${level.animalPlural}, ` +
     `${scoreBreakdown.humansCollectedTotal} humans, ` +
-    `${scoreBreakdown.boostersCollectedTotal} diamonds, waves 3 / 3`;
+    `${scoreBreakdown.boostersCollectedTotal} diamonds · ${wavesCleared}/${waveConfigs.length} waves cleared`;
 }
+
+function createRadarBackground(size) {
+  const gradient = minimap.createRadialGradient(size / 2, size / 2, 8, size / 2, size / 2, size / 1.1);
+  gradient.addColorStop(0, "rgba(18, 39, 67, 0.98)");
+  gradient.addColorStop(1, "rgba(5, 13, 28, 0.98)");
+  return gradient;
+}
+
+const radarBackground = createRadarBackground(minimapCanvas.width);
 
 function drawMinimap(elapsed) {
   const size = minimapCanvas.width;
@@ -4516,10 +4660,7 @@ function drawMinimap(elapsed) {
   const scale = size / 92;
 
   minimap.clearRect(0, 0, size, size);
-  const gradient = minimap.createRadialGradient(size / 2, size / 2, 8, size / 2, size / 2, size / 1.1);
-  gradient.addColorStop(0, "rgba(18, 39, 67, 0.98)");
-  gradient.addColorStop(1, "rgba(5, 13, 28, 0.98)");
-  minimap.fillStyle = gradient;
+  minimap.fillStyle = radarBackground;
   minimap.fillRect(0, 0, size, size);
 
   drawMapBoundary(size, scale);
@@ -4550,8 +4691,22 @@ function drawMinimap(elapsed) {
   }, size, scale, 2.4);
 
   if (lastCow) {
-    const point = radarPoint(lastCow.position, size, scale);
-    if (point) {
+    const point = radarPoint(lastCow.position, size, scale, false);
+    const dx = point.x - center, dy = point.y - center;
+    if (dx * dx + dy * dy > (center - 7) ** 2) {
+      minimap.save();
+      minimap.translate(center, center);
+      minimap.rotate(Math.atan2(dy, dx));
+      minimap.beginPath();
+      minimap.moveTo(center - 2, 0);
+      minimap.lineTo(center - 14, -6);
+      minimap.lineTo(center - 11, 0);
+      minimap.lineTo(center - 14, 6);
+      minimap.closePath();
+      minimap.fillStyle = "#ffe86b";
+      minimap.fill();
+      minimap.restore();
+    } else {
       const pulse = 5.4 + Math.sin(elapsed * 5.8) * 1.2;
       minimap.beginPath();
       minimap.arc(point.x, point.y, pulse, 0, Math.PI * 2);
@@ -4640,21 +4795,11 @@ function drawMapWater(size, scale) {
   minimap.strokeStyle = "rgba(130, 235, 255, 0.26)";
   minimap.lineWidth = 1;
 
+  const angle = Math.atan2(-ufoState.heading.x, -ufoState.heading.z);
   for (const body of waterBodies) {
+    const point = radarPointFromCoords(body.x, body.z, size, scale, false);
     minimap.beginPath();
-    for (let i = 0; i <= 40; i += 1) {
-      const angle = (i / 40) * Math.PI * 2;
-      const point = radarPointFromCoords(
-        body.x + Math.cos(angle) * body.rx,
-        body.z + Math.sin(angle) * body.rz,
-        size,
-        scale,
-        false
-      );
-      if (i === 0) minimap.moveTo(point.x, point.y);
-      else minimap.lineTo(point.x, point.y);
-    }
-    minimap.closePath();
+    minimap.ellipse(point.x, point.y, body.rx * scale, body.rz * scale, angle, 0, Math.PI * 2);
     minimap.fill();
     minimap.stroke();
   }
@@ -4836,7 +4981,7 @@ function playNextMusicTrack() {
 }
 
 function playMusicTrack() {
-  if (!musicAudio || soundMuted || !musicEnabled) return;
+  if (!musicAudio || !musicAudio.paused || soundMuted || !musicEnabled) return;
   updateMusicTrackVolume();
   musicAudio.play().catch(() => {
     // The browser will allow playback after the first user gesture.
@@ -5366,6 +5511,10 @@ function resizeGame() {
   composer.setSize(width, height);
   resizeGtaoPass(width, height);
   bloomPass.setSize(width, height);
+  if (missionPaused) {
+    updateShadowMap();
+    composer.render(0);
+  }
 
   lastRenderWidth = width;
   lastRenderHeight = height;
@@ -5451,6 +5600,33 @@ async function runModelIntegrationChecks() {
         if (node.name.startsWith("asset_")) seen.add(node.name.slice(6));
       });
       assert(hazards.length === 3, `${level}: drones missing`);
+      for (const mode of ["hard", "easy", "normal"]) {
+        setDifficulty(mode, { persist: false });
+        const markers = levelObjects.filter(object => object.name.startsWith("patrol-center-marker-"));
+        assert(markers.length === hazards.length && markers.length === difficultyConfigs[mode].droneCount,
+          `${level}: stale patrol markers after switching to ${mode}`);
+      }
+      resetRunState();
+      updateHazards(0, 0, false);
+      assert(hazards.every(drone => horizontalDistanceSq(drone.position, ufo.group.position) > drone.userData.warningRadius ** 2),
+        `${level}: patrol too close at launch`);
+      const firstAnimal = collectibles[0];
+      const origin = firstAnimal.position.clone();
+      ufo.group.position.copy(origin).add(new THREE.Vector3(0, 11, 0));
+      keys.add("Space");
+      updateBeam(0.05, 0);
+      assert(abductingTarget === firstAnimal, `${level}: target lock failed`);
+      ufo.group.position.x += 18;
+      updateBeam(0.05, 0.05);
+      keys.clear();
+      updateBeam(0.05, 0.1);
+      assert(!abductingTarget && firstAnimal.position.equals(origin), `${level}: cancelled pull left unsafe position`);
+      openSettings();
+      const pausedTime = clock.elapsedTime;
+      tick();
+      assert(!clock.running && clock.elapsedTime === pausedTime, `${level}: clock advanced while paused`);
+      closeSettings();
+      assert(clock.running && clock.elapsedTime === pausedTime, `${level}: pause changed mission time`);
       const rotor = hazards[0].userData.rotors[0];
       const angle = rotor.rotation.y;
       updateHazards(0.05, 1, false);
@@ -5527,6 +5703,7 @@ async function runModelIntegrationChecks() {
       }
       clearWaveTransitionTimers();
       finishMission(30);
+      assert(wavesCleared === 3 && scoreBreakdown.animalsCollectedTotal === 45, `${level}: incorrect results`);
       assert(gameWon && uiState === UI_STATES.MISSION_COMPLETE, `${level}: completion screen`);
       const oldY = ufo.group.position.y;
       updateTakeoff(0.016, clock.elapsedTime);
@@ -5607,6 +5784,7 @@ if (import.meta.env.DEV && hasRuntimeFlag("flightTest")) {
     renderer.setAnimationLoop(null);
     soundMuted = true;
     const report = [];
+    difficulty = "normal";
     const percentile = (values, p) => [...values].sort((a, b) => a - b)[Math.floor(values.length * p)];
     for (const level of ["farm", "desert", "ice"]) {
       applyLevel(level); resetRunState(); prepareWave(2);
@@ -5649,4 +5827,37 @@ if (import.meta.env.DEV && hasRuntimeFlag("flightTest")) {
     node.style.cssText = "position:fixed;top:8px;left:8px;z-index:1000;background:#10231f;color:white;padding:12px;max-height:90vh;overflow:auto";
     document.body.append(node);
   });
+}
+
+// Exercise the actual intro, inputs, HUD, audio and composer on a fresh page.
+if (import.meta.env.DEV && hasRuntimeFlag("beamTest")) {
+  playButtonNode.addEventListener("click", async () => {
+    const next = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const attempts = [];
+    while (uiState !== UI_STATES.PLAYING) await next();
+    for (let i = 0; i < 2; i++) {
+      for (let frame = 0; frame < 20; frame++) await next();
+      const programs = renderer.info.programs.length;
+      const start = performance.now();
+      window.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", key: " " }));
+      let previous = start;
+      const intervals = [];
+      for (let frame = 0; frame < 10; frame++) {
+        await next();
+        const now = performance.now();
+        intervals.push(Math.round(now - previous));
+        previous = now;
+      }
+      attempts.push({active: beam.visible, programsAdded: renderer.info.programs.length - programs,
+        intervals, peak: Math.max(...intervals), sound: Boolean(beamAudio && !beamAudio.paused) });
+      window.dispatchEvent(new KeyboardEvent("keyup", { code: "Space", key: " " }));
+      beamLatchUntil = 0;
+    }
+    const report = document.createElement("pre");
+    report.id = "beam-test-results";
+    report.style.cssText = "position:fixed;top:10px;left:8px;z-index:1000;background:#10231f;color:white;padding:12px";
+    report.textContent = JSON.stringify(attempts, null, 2);
+    document.body.append(report);
+    openSettings();
+  }, { once: true });
 }
